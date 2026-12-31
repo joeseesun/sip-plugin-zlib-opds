@@ -1,7 +1,9 @@
-// sip-plugin/v2.2 catalog plugin for heartleo/zlib OPDS 1.2 server (`zlib opds`).
-// Runs inside Sip's Boa JS sandbox: ES5-style syntax only, no network except sip.http.fetch.
+// sip-plugin/v2.2 declarative catalog plugin for heartleo/zlib OPDS 1.2 server (`zlib opds`).
+// Runs inside Sip's Boa JS sandbox: ES5 syntax only, no network except sip.http.fetch.
 
 var DEFAULT_SERVER = "http://127.0.0.1:8080";
+var CACHE_TTL_MS = 3 * 60 * 1000;
+var CACHE_KEYS = ["feed:/recommended", "feed:/popular"];
 
 function settingsOf(ctx) {
   return (ctx && ctx.settings) || {};
@@ -12,8 +14,7 @@ function trimSlash(url) {
 }
 
 function serverOf(settings) {
-  var s = trimSlash(settings.serverUrl) || DEFAULT_SERVER;
-  return s;
+  return trimSlash(settings.serverUrl) || DEFAULT_SERVER;
 }
 
 function authHeaders(settings) {
@@ -28,18 +29,38 @@ function authHeaders(settings) {
   return headers;
 }
 
+function codePointToString(cp) {
+  if (!(cp > 0 && cp <= 0x10ffff)) return "";
+  if (cp <= 0xffff) return String.fromCharCode(cp);
+  cp -= 0x10000;
+  return String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+}
+
 function decodeXml(s) {
-  return String(s || "")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x27;/gi, "'")
-    .replace(/&amp;/g, "&");
+  var str = String(s || "");
+  if (str.indexOf("&") === -1) return str;
+  return str
+    .replace(/&#x([0-9a-f]+);/gi, function (m, hex) {
+      var cp = parseInt(hex, 16);
+      return codePointToString(cp) || m;
+    })
+    .replace(/&#([0-9]+);/g, function (m, dec) {
+      var cp = parseInt(dec, 10);
+      return codePointToString(cp) || m;
+    })
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&mdash;/gi, "—")
+    .replace(/&ndash;/gi, "–")
+    .replace(/&hellip;/gi, "…")
+    .replace(/&apos;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&");
 }
 
 function stripTags(s) {
-  return String(s || "").replace(/<[^>]+>/g, "");
+  return String(s || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 }
 
 function extractTag(xml, tag) {
@@ -49,21 +70,7 @@ function extractTag(xml, tag) {
   );
   var m = String(xml || "").match(re);
   if (!m) return "";
-  return decodeXml(stripTags(m[1]).trim());
-}
-
-function extractAllTags(xml, tag) {
-  var out = [];
-  var re = new RegExp(
-    "<(?:[a-z0-9_-]+:)?" + tag + "(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:[a-z0-9_-]+:)?" + tag + ">",
-    "gi"
-  );
-  var m;
-  while ((m = re.exec(String(xml || ""))) !== null) {
-    var v = decodeXml(stripTags(m[1]).trim());
-    if (v) out.push(v);
-  }
-  return out;
+  return decodeXml(stripTags(m[1]));
 }
 
 function attrOf(attrs, name) {
@@ -100,9 +107,34 @@ function parseLinks(block) {
       href: href,
       rel: attrOf(attrs, "rel").toLowerCase(),
       type: attrOf(attrs, "type").toLowerCase(),
+      title: attrOf(attrs, "title"),
+      length: attrOf(attrs, "length"),
     });
   }
   return links;
+}
+
+function formatFromMime(mime, url) {
+  var m = String(mime || "").toLowerCase();
+  if (m.indexOf("epub") !== -1) return "epub";
+  if (m.indexOf("pdf") !== -1) return "pdf";
+  if (m.indexOf("mobipocket") !== -1 || m.indexOf("mobi") !== -1) return "mobi";
+  if (m.indexOf("amazon") !== -1 || m.indexOf("azw") !== -1) return "azw3";
+  if (m.indexOf("plain") !== -1) return "txt";
+  if (m.indexOf("fictionbook") !== -1) return "fb2";
+  if (m.indexOf("comicbook") !== -1) return "cbz";
+  if (m.indexOf("rtf") !== -1) return "rtf";
+  if (m.indexOf("djvu") !== -1) return "djvu";
+  var u = String(url || "").split("?")[0].match(/\.([a-z0-9]{2,5})$/i);
+  return u ? u[1].toLowerCase() : "epub";
+}
+
+function formatBytes(lenStr) {
+  var n = parseInt(String(lenStr || ""), 10);
+  if (!(n > 0)) return "";
+  if (n >= 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+  if (n >= 1024) return Math.round(n / 1024) + " KB";
+  return n + " B";
 }
 
 function parseEntry(block, baseUrl) {
@@ -121,10 +153,25 @@ function parseEntry(block, baseUrl) {
   var coverUrl = "";
   var thumbUrl = "";
   var navUrl = "";
+  var altUrl = "";
+  var acquisitions = [];
+  var seenAcq = {};
+
   for (var j = 0; j < links.length; j++) {
     var l = links[j];
     var abs = resolveUrl(baseUrl, l.href);
     if (l.rel.indexOf("opds-spec.org/acquisition") !== -1) {
+      var fmt = formatFromMime(l.type, abs);
+      if (!seenAcq[abs]) {
+        seenAcq[abs] = true;
+        acquisitions.push({
+          id: abs,
+          label: fmt.toUpperCase(),
+          format: fmt,
+          size: formatBytes(l.length),
+          url: abs,
+        });
+      }
       if (!downloadUrl || l.type.indexOf("epub") !== -1) {
         downloadUrl = abs;
         mime = l.type;
@@ -133,10 +180,13 @@ function parseEntry(block, baseUrl) {
       coverUrl = abs;
     } else if (l.rel === "http://opds-spec.org/image/thumbnail") {
       thumbUrl = abs;
+    } else if (l.rel === "alternate" && l.type.indexOf("html") !== -1) {
+      altUrl = abs;
     } else if (!downloadUrl && !navUrl && l.type.indexOf("atom+xml") !== -1) {
       navUrl = abs;
     }
   }
+
   return {
     title: title,
     id: extractTag(block, "id"),
@@ -148,8 +198,10 @@ function parseEntry(block, baseUrl) {
     year: extractTag(block, "issued"),
     coverUrl: coverUrl || thumbUrl,
     downloadUrl: downloadUrl,
+    acquisitions: acquisitions,
     mime: mime,
     navUrl: navUrl,
+    altUrl: altUrl,
   };
 }
 
@@ -177,26 +229,11 @@ function parseFeed(xml, baseUrl) {
   };
 }
 
-function formatFromMime(mime, url) {
-  var m = String(mime || "").toLowerCase();
-  if (m.indexOf("epub") !== -1) return "epub";
-  if (m.indexOf("pdf") !== -1) return "pdf";
-  if (m.indexOf("mobipocket") !== -1 || m.indexOf("mobi") !== -1) return "mobi";
-  if (m.indexOf("amazon") !== -1 || m.indexOf("azw") !== -1) return "azw3";
-  if (m.indexOf("plain") !== -1) return "txt";
-  if (m.indexOf("fictionbook") !== -1) return "fb2";
-  if (m.indexOf("comicbook") !== -1) return "cbz";
-  if (m.indexOf("rtf") !== -1) return "rtf";
-  if (m.indexOf("djvu") !== -1) return "djvu";
-  var u = String(url || "").split("?")[0].match(/\.([a-z0-9]{2,5})$/i);
-  return u ? u[1].toLowerCase() : "epub";
-}
-
 var NAV_LOCALIZE = {
-  "/recommended": { title: "推荐", summary: "Z-Library 为你的账号推荐的图书。" },
-  "/popular": { title: "热门", summary: "当前最热门的图书。" },
-  "/favorites": { title: "收藏", summary: "你收藏的图书。" },
-  "/history": { title: "下载历史", summary: "这个账号之前下载过的图书。" },
+  "/recommended": { title: "推荐", summary: "Z-Library 为你的账号精选推荐的图书。" },
+  "/popular": { title: "热门", summary: "当前社区最受欢迎的图书榜单。" },
+  "/favorites": { title: "收藏", summary: "你在 Z-Library 收藏的图书。" },
+  "/history": { title: "下载历史", summary: "这个账号之前下载过的图书记录。" },
 };
 
 var TITLE_LOCALIZE = {
@@ -254,6 +291,15 @@ function localizeLanguage(lang) {
   return LANG_LOCALIZE[key] || lang;
 }
 
+function canonicalLang(lang) {
+  var raw = String(lang || "").trim().toLowerCase();
+  if (!raw) return "";
+  if (raw === "中文" || raw === "chinese" || raw === "zh" || raw === "zh-cn" || raw === "zh-tw") return "chinese";
+  if (raw === "英语" || raw === "english" || raw === "en") return "english";
+  if (raw === "日语" || raw === "japanese" || raw === "ja") return "japanese";
+  return raw;
+}
+
 function localizeSummary(summary) {
   var s = String(summary || "");
   if (!s) return s;
@@ -266,8 +312,24 @@ function localizeSummary(summary) {
   return s;
 }
 
-// The feed carries "publisher · year" so Sip's 书库搜索 rows (which only show
-// publisher/size) keep the year visible; here the year has its own meta row.
+function extractRating(text) {
+  var s = String(text || "");
+  var m = s.match(/(?:rating|评分)\s*[:：]?\s*(\d(?:\.\d)?)\s*(?:\/\s*5(?:\.0)?)?/i);
+  if (m) {
+    var val = parseFloat(m[1]);
+    if (val > 0 && val <= 5) return val.toFixed(1);
+  }
+  return "";
+}
+
+function extractFileSize(text) {
+  var s = String(text || "");
+  var m = s.match(/(\d+(?:\.\d+)?\s*(?:MB|KB|GB))/i);
+  return m ? m[1].toUpperCase() : "";
+}
+
+// The feed carries "publisher · year" so Sip's search rows keep the year visible;
+// here the year has its own meta row so we strip the duplicate suffix.
 function cleanPublisher(publisher, year) {
   var p = String(publisher || "").trim();
   var y = String(year || "").trim();
@@ -280,53 +342,143 @@ function cleanPublisher(publisher, year) {
   return p;
 }
 
+function extractYearNum(raw) {
+  var m = String(raw || "").match(/\b(1[89]\d{2}|20\d{2})\b/);
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+function buildCopyCitation(title, authors, publisher, year, format) {
+  var parts = [title];
+  if (authors) parts.push("作者：" + authors);
+  if (publisher) parts.push("出版社：" + publisher);
+  if (year) parts.push("年份：" + year);
+  if (format) parts.push("格式：" + String(format).toUpperCase());
+  parts.push("来源：Z-Library OPDS");
+  return parts.join("\n");
+}
+
 function bookItem(e) {
   var format = formatFromMime(e.mime, e.downloadUrl);
   var lang = localizeLanguage(e.language);
-  var metaLine = localizeSummary(e.content || "");
+  var rawMetaLine = String(e.content || "");
+  var metaLine = localizeSummary(rawMetaLine);
   var intro = String(e.summary || "").trim();
   var publisher = cleanPublisher(e.publisher, e.year);
+  var yearNum = extractYearNum(e.year || rawMetaLine);
+  var rating = extractRating(rawMetaLine);
+  var sizeStr = extractFileSize(rawMetaLine);
+  var authorsStr = e.authors.join(", ");
+
   var meta = [];
+  if (authorsStr) meta.push({ label: "作者", value: authorsStr });
   if (publisher) meta.push({ label: "出版社", value: publisher });
   if (e.year) meta.push({ label: "年份", value: e.year });
   if (lang) meta.push({ label: "语言", value: lang });
   if (format) meta.push({ label: "格式", value: String(format).toUpperCase() });
-  return {
+  if (sizeStr) meta.push({ label: "大小", value: sizeStr });
+  if (rating) meta.push({ label: "评分", value: rating + " / 5" });
+
+  var tags = [];
+  if (lang) tags.push(lang);
+  if (publisher) tags.push(publisher);
+
+  var variants = [];
+  for (var i = 0; i < (e.acquisitions || []).length; i++) {
+    var acq = e.acquisitions[i];
+    variants.push({
+      id: acq.id,
+      label: acq.label,
+      format: acq.format,
+      size: acq.size || sizeStr,
+    });
+  }
+
+  var actions = [];
+  if (e.authors && e.authors.length > 0 && e.authors[0]) {
+    actions.push({
+      id: "search-author",
+      label: "搜同作者",
+      actionId: "search-author",
+      payload: { author: e.authors[0] },
+    });
+  }
+  actions.push({
+    id: "copy-cite",
+    label: "复制书目",
+    copyText: buildCopyCitation(e.title, authorsStr, publisher, e.year, format),
+  });
+
+  var item = {
     id: e.downloadUrl,
     name: e.title,
     isFolder: false,
     format: format,
-    author: e.authors.join(", "),
+    author: authorsStr,
     description: intro,
     summary: intro,
     subtitle: metaLine,
     coverUrl: e.coverUrl,
     language: lang,
-    year: e.year,
+    tags: tags,
+    stats: sizeStr,
+    publishedAt: e.year || (yearNum ? String(yearNum) : ""),
     meta: meta,
     downloadUrl: e.downloadUrl,
+    actions: actions,
   };
+  if (yearNum) item.year = yearNum;
+  if (rating) item.rating = rating;
+  if (variants.length > 0) item.variants = variants;
+  if (e.altUrl) item.webUrl = e.altUrl;
+  return item;
 }
 
-function navItem(e) {
+function navItem(e, coverUrl) {
   var m = localizeNav(e);
-  return {
+  var out = {
     id: e.navUrl,
     name: m.title,
     isFolder: true,
     path: e.navUrl,
     description: m.summary,
   };
+  if (coverUrl) out.coverUrl = coverUrl;
+  return out;
 }
 
-function entriesToItems(entries) {
+function entriesToItems(entries, coverByPath) {
   var items = [];
   for (var i = 0; i < entries.length; i++) {
     var e = entries[i];
-    if (e.downloadUrl) items.push(bookItem(e));
-    else if (e.navUrl) items.push(navItem(e));
+    if (e.downloadUrl) {
+      items.push(bookItem(e));
+    } else if (e.navUrl) {
+      var p = urlPath(e.navUrl);
+      items.push(navItem(e, coverByPath ? coverByPath[p] : ""));
+    }
   }
   return items;
+}
+
+function readKvJson(key) {
+  try {
+    var raw = sip.kv.get(key);
+    if (!raw) return null;
+    var parsed = JSON.parse(raw);
+    if (!parsed || !parsed.ts) return null;
+    if (Date.now() - parsed.ts > CACHE_TTL_MS) return null;
+    return parsed.data;
+  } catch (err) {
+    return null;
+  }
+}
+
+function writeKvJson(key, data) {
+  try {
+    sip.kv.set(key, JSON.stringify({ ts: Date.now(), data: data }));
+  } catch (err) {
+    // Non-fatal cache write error
+  }
 }
 
 function fetchFeed(ctx, url) {
@@ -352,6 +504,133 @@ function fetchFeed(ctx, url) {
   return parseFeed(body, url);
 }
 
+function fetchCachedFeedBooks(ctx, path) {
+  var key = "feed:" + path;
+  var cached = readKvJson(key);
+  if (cached && Array.isArray(cached)) return cached;
+  try {
+    var url = serverOf(settingsOf(ctx)) + path;
+    var feed = fetchFeed(ctx, url);
+    var books = [];
+    for (var i = 0; i < feed.entries.length; i++) {
+      if (feed.entries[i].downloadUrl) {
+        books.push(bookItem(feed.entries[i]));
+      }
+    }
+    writeKvJson(key, books);
+    return books;
+  } catch (err) {
+    sip.log.warn("预取 " + path + " 失败：" + String(err));
+    return [];
+  }
+}
+
+function buildTabs(server) {
+  return [
+    { id: "overview", label: "总览", path: "/" },
+    { id: "recommended", label: "推荐", path: server + "/recommended" },
+    { id: "popular", label: "热门", path: server + "/popular" },
+    { id: "favorites", label: "收藏", path: server + "/favorites" },
+    { id: "history", label: "下载历史", path: server + "/history" },
+  ];
+}
+
+function viewConfigOf(settings) {
+  var layout = String(settings.defaultView || "bookshelf");
+  if (layout !== "bookshelf" && layout !== "grid" && layout !== "list") {
+    layout = "bookshelf";
+  }
+  return {
+    layout: layout,
+    coverAspect: "book",
+    coverFit: "cover",
+    cardStyle: "side-cover",
+    searchPlaceholder: "搜索书名、作者、ISBN 或关键词…",
+    primaryActionLabel: "加入书架",
+    showUnimportedFilter: true,
+  };
+}
+
+function applyFiltersAndSort(items, filters, sort, preferredLang) {
+  var langFilter = (filters && filters.lang) || "all";
+  var formatFilter = (filters && filters.format) || "all";
+  var out = [];
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i];
+    if (it.isFolder) {
+      out.push(it);
+      continue;
+    }
+    if (langFilter !== "all" && canonicalLang(it.language) !== langFilter) {
+      continue;
+    }
+    if (formatFilter !== "all" && String(it.format || "").toLowerCase() !== formatFilter) {
+      continue;
+    }
+    out.push(it);
+  }
+
+  var pref = canonicalLang(preferredLang);
+  if (sort === "year_desc") {
+    out.sort(function (a, b) {
+      return (Number(b.year) || 0) - (Number(a.year) || 0);
+    });
+  } else if (sort === "rating_desc") {
+    out.sort(function (a, b) {
+      return (parseFloat(b.rating) || 0) - (parseFloat(a.rating) || 0);
+    });
+  } else if (pref && pref !== "all") {
+    out.sort(function (a, b) {
+      var ap = canonicalLang(a.language) === pref ? 0 : 1;
+      var bp = canonicalLang(b.language) === pref ? 0 : 1;
+      return ap - bp;
+    });
+  }
+  return out;
+}
+
+function buildFilterSpecs(items) {
+  var hasZh = false;
+  var hasEn = false;
+  var hasEpub = false;
+  var hasPdf = false;
+  var hasMobi = false;
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i];
+    if (it.isFolder) continue;
+    var cl = canonicalLang(it.language);
+    if (cl === "chinese") hasZh = true;
+    if (cl === "english") hasEn = true;
+    var fm = String(it.format || "").toLowerCase();
+    if (fm === "epub") hasEpub = true;
+    if (fm === "pdf") hasPdf = true;
+    if (fm === "mobi" || fm === "azw3") hasMobi = true;
+  }
+  var filters = [];
+  if (hasZh || hasEn) {
+    var langOpts = [{ value: "all", label: "全部" }];
+    if (hasZh) langOpts.push({ value: "chinese", label: "中文" });
+    if (hasEn) langOpts.push({ value: "english", label: "英语" });
+    filters.push({ key: "lang", label: "语言", defaultValue: "all", options: langOpts });
+  }
+  var fmtOpts = [{ value: "all", label: "全部" }];
+  if (hasEpub) fmtOpts.push({ value: "epub", label: "EPUB" });
+  if (hasPdf) fmtOpts.push({ value: "pdf", label: "PDF" });
+  if (hasMobi) fmtOpts.push({ value: "mobi", label: "MOBI" });
+  if (fmtOpts.length > 2) {
+    filters.push({ key: "format", label: "格式", defaultValue: "all", options: fmtOpts });
+  }
+  return filters;
+}
+
+function buildSortOptions() {
+  return [
+    { value: "default", label: "默认" },
+    { value: "year_desc", label: "最新出版" },
+    { value: "rating_desc", label: "评分最高" },
+  ];
+}
+
 function targetUrl(ctx, path, cursor) {
   var server = serverOf(settingsOf(ctx));
   if (cursor && /^https?:\/\//i.test(String(cursor))) return String(cursor);
@@ -372,26 +651,116 @@ function testConnection(ctx) {
   return { ok: true, message: "zlib OPDS 连通（根目录 " + count + " 个入口）" };
 }
 
+function firstCover(books) {
+  for (var i = 0; i < books.length; i++) {
+    if (books[i].coverUrl) return books[i].coverUrl;
+  }
+  return "";
+}
+
+function isRootPath(path) {
+  var clean = trimSlash(path);
+  return clean === "" || clean === "/" || /^https?:\/\/[^\/]+$/i.test(clean);
+}
+
 function catalogList(ctx, input) {
+  var settings = settingsOf(ctx);
+  var server = serverOf(settings);
   var path = (input && input.path) || "/";
   var cursor = (input && input.cursor) || "";
+  var filters = (input && input.filters) || {};
+  var sort = (input && input.sort) || "default";
   var url = targetUrl(ctx, path, cursor);
   var feed = fetchFeed(ctx, url);
-  var items = entriesToItems(feed.entries);
-  var feedTitle = localizeFeedTitle(feed.title) || "Z-Library";
-  var breadcrumbs;
-  if (trimSlash(path) === "" || path === "/" || /^https?:\/\/[^\/]+\/?$/.test(String(path))) {
-    breadcrumbs = [{ label: "Z-Library", path: "/" }];
-  } else {
-    breadcrumbs = [
-      { label: "Z-Library", path: "/" },
-      { label: feedTitle, path: url },
-    ];
+  var root = !cursor && isRootPath(path);
+  var view = viewConfigOf(settings);
+  var tabs = buildTabs(server);
+
+  if (root) {
+    var showShelves = settings.showOverviewShelves !== false;
+    var recBooks = showShelves ? fetchCachedFeedBooks(ctx, "/recommended") : [];
+    var popBooks = showShelves ? fetchCachedFeedBooks(ctx, "/popular") : [];
+    var coverByPath = {
+      "/recommended": firstCover(recBooks),
+      "/popular": firstCover(popBooks),
+    };
+    var navItems = entriesToItems(feed.entries, coverByPath);
+    var sections = [];
+    if (recBooks.length > 0) {
+      sections.push({
+        id: "recommended-shelf",
+        title: "为你推荐",
+        subtitle: "根据你的 Z-Library 账号偏好精选",
+        viewAllPath: server + "/recommended",
+        viewAllLabel: "查看全部",
+        layout: "row",
+        items: recBooks.slice(0, 12),
+      });
+    }
+    if (popBooks.length > 0) {
+      sections.push({
+        id: "popular-shelf",
+        title: "当下热门",
+        subtitle: "社区下载与收藏最多的图书",
+        viewAllPath: server + "/popular",
+        viewAllLabel: "查看全部",
+        layout: "row",
+        items: popBooks.slice(0, 12),
+      });
+    }
+    var stats = [];
+    if (recBooks.length > 0) stats.push({ label: "推荐书目", value: String(recBooks.length) });
+    if (popBooks.length > 0) stats.push({ label: "热门榜单", value: String(popBooks.length) });
+
+    var rootOut = {
+      path: "/",
+      title: "Z-Library 书库",
+      subtitle: "封面书架浏览推荐、热门、收藏与历史，点击任意封面查看详情并导入阅读。",
+      view: view,
+      tabs: tabs,
+      breadcrumbs: [{ label: "Z-Library", path: "/" }],
+      pageActions: [
+        { id: "clear-cache", label: "刷新缓存", actionId: "clear-cache", variant: "ghost" },
+      ],
+      notice: {
+        tone: "info",
+        text: "下载电子书会消耗当前 Z-Library 账号的每日下载额度（可在终端运行 zlib profile 查看剩余次数）。",
+      },
+      hero: {
+        badge: "OPDS 书库",
+        title: "发现下一本好书",
+        subtitle: "支持封面墙、封面卡片与紧凑列表切换；点击任意图书按需查看简介与多格式下载。",
+        coverUrl: firstCover(recBooks) || firstCover(popBooks),
+        stats: stats,
+        action: { label: "逛热门榜", path: server + "/popular" },
+      },
+      sections: sections,
+      defaultHeaders: authHeaders(settings),
+      items: navItems,
+      hasMore: false,
+    };
+    return rootOut;
   }
+
+  var rawItems = entriesToItems(feed.entries);
+  var filterSpecs = buildFilterSpecs(rawItems);
+  var items = applyFiltersAndSort(rawItems, filters, sort, settings.preferredLanguage);
+  var feedTitle = localizeFeedTitle(feed.title) || "Z-Library";
   var out = {
     path: url,
     title: feedTitle,
-    breadcrumbs: breadcrumbs,
+    view: view,
+    tabs: tabs,
+    breadcrumbs: [
+      { label: "Z-Library", path: "/" },
+      { label: feedTitle, path: url },
+    ],
+    pageActions: [
+      { id: "clear-cache", label: "刷新缓存", actionId: "clear-cache", variant: "ghost" },
+    ],
+    filters: filterSpecs,
+    sortOptions: buildSortOptions(),
+    defaultHeaders: authHeaders(settings),
     items: items,
     hasMore: Boolean(feed.nextHref),
   };
@@ -403,28 +772,86 @@ function catalogSearch(ctx, input) {
   var query = String((input && input.query) || "").trim();
   if (!query) return catalogList(ctx, { path: "/" });
   var settings = settingsOf(ctx);
+  var server = serverOf(settings);
+  var filters = (input && input.filters) || {};
+  var sort = (input && input.sort) || "default";
   var url = "";
   if (input && input.cursor && /^https?:\/\//i.test(String(input.cursor))) {
     url = String(input.cursor);
   } else {
     var page = Number((input && input.page) || 1);
     if (!(page >= 1)) page = 1;
-    url = serverOf(settings) + "/search?q=" + encodeURIComponent(query);
+    url = server + "/search?q=" + encodeURIComponent(query);
     if (page > 1) url += "&page=" + page;
   }
   var feed = fetchFeed(ctx, url);
+  var rawItems = entriesToItems(feed.entries);
+  var items = applyFiltersAndSort(rawItems, filters, sort, settings.preferredLanguage);
   var out = {
     path: "search:" + query,
-    title: "搜索: " + query,
+    title: "搜索：" + query,
+    view: viewConfigOf(settings),
+    tabs: buildTabs(server),
     breadcrumbs: [
       { label: "Z-Library", path: "/" },
-      { label: "搜索: " + query, path: url },
+      { label: "搜索：" + query, path: url },
     ],
-    items: entriesToItems(feed.entries),
+    filters: buildFilterSpecs(rawItems),
+    sortOptions: buildSortOptions(),
+    defaultHeaders: authHeaders(settings),
+    items: items,
     hasMore: Boolean(feed.nextHref),
   };
   if (feed.nextHref) out.nextCursor = feed.nextHref;
   return out;
+}
+
+function catalogDetail(ctx, input) {
+  var settings = settingsOf(ctx);
+  var item = (input && input.item) || {};
+  var id = String((input && input.id) || item.id || "").trim();
+  var out = {
+    id: id,
+    defaultHeaders: authHeaders(settings),
+  };
+  var hasSummary = Boolean(String(item.summary || item.description || "").trim());
+  if (!hasSummary) {
+    out.detailNotice = {
+      tone: "info",
+      text: "当前 OPDS 条目未包含简介。若使用 heartleo/zlib，应用本仓库 server/zlib-opds.patch 后即可自动补全完整简介、年份与评分。",
+    };
+  }
+  return out;
+}
+
+function catalogAction(ctx, input) {
+  var actionId = String((input && input.actionId) || "");
+  if (actionId === "clear-cache") {
+    for (var i = 0; i < CACHE_KEYS.length; i++) {
+      try {
+        sip.kv.delete(CACHE_KEYS[i]);
+      } catch (err) {
+        // Ignore
+      }
+    }
+    return {
+      ok: true,
+      message: "已清空书库缓存并刷新",
+      refresh: true,
+    };
+  }
+  if (actionId === "search-author") {
+    var payload = (input && input.payload) || {};
+    var author = String(payload.author || (input && input.item && input.item.author) || "").trim();
+    if (!author) {
+      return { ok: false, message: "未获取到作者信息" };
+    }
+    return {
+      ok: true,
+      searchQuery: author,
+    };
+  }
+  return { ok: false, message: "未知操作：" + actionId };
 }
 
 function safeFileName(name, ext) {
@@ -439,10 +866,11 @@ function safeFileName(name, ext) {
 
 function catalogResolveDownload(ctx, input) {
   var settings = settingsOf(ctx);
-  var id = String((input && input.id) || "").trim();
-  if (!id) throw new Error("NOT_CONFIGURED: 缺少下载地址");
-  var url = resolveUrl(serverOf(settings), id);
-  var ext = formatFromMime("", url);
+  var rawId = String((input && (input.variantId || input.id)) || "").trim();
+  if (!rawId) throw new Error("NOT_CONFIGURED: 缺少下载地址");
+  var url = resolveUrl(serverOf(settings), rawId);
+  var preferredExt = input && input.format ? String(input.format).toLowerCase() : "";
+  var ext = preferredExt || formatFromMime("", url);
   var name = (input && input.name) || "book";
   return {
     url: url,
@@ -455,5 +883,7 @@ globalThis.plugin = {
   testConnection: testConnection,
   catalogList: catalogList,
   catalogSearch: catalogSearch,
+  catalogDetail: catalogDetail,
+  catalogAction: catalogAction,
   catalogResolveDownload: catalogResolveDownload,
 };

@@ -1,17 +1,18 @@
 # sip-plugin-zlib-opds
 
-把 [heartleo/zlib](https://github.com/heartleo/zlib) 提供的 **OPDS 1.2 目录服务**（`zlib opds`）接入 [Sip（细品）](https://github.com/joeseesun/sip) 书库工作台的目录插件（`sip-plugin/v2.2` · `catalog`）。
+把 [heartleo/zlib](https://github.com/heartleo/zlib) 提供的 **OPDS 1.2 目录服务**（`zlib opds`）接入 [Sip（细品）](https://github.com/joeseesun/sip) 书库工作台的声明式目录插件（`sip-plugin/v2.2` · `catalog`）。
 
 > 这个插件只负责「把本地已经跑起来的 zlib OPDS 服务接进 Sip」，本身不带 Z-Library 账号、不包含任何服务端代码。使用前需要在本机或局域网跑好 `zlib opds`（见下方「前置条件」）。
 
-## 功能
+## 功能亮点（v1.1.0）
 
-- 浏览 **推荐 / 热门 / 收藏 / 下载历史** 四个 OPDS 目录
-- 关键词搜索（`/search?q=`），支持翻页（`nextCursor` 游标）
-- 列表项展示封面、作者、年份、语言、出版社、格式；详情面板带简介
-- 一键「加入书架 / 导入并立即阅读」：由 Sip 通过插件返回的下载直链拉取 EPUB/PDF/MOBI 并入库
-- 界面文案中文化：目录名、搜索标题、`评分 / 语言 / 格式` 等
-- 支持 HTTP Basic 认证（`ZLIB_OPDS_PASSWORD`）
+- **封面书店式总览页**：顶部固定 `总览 / 推荐 / 热门 / 收藏 / 下载历史` 导航条，内置焦点推荐横幅、「为你推荐」「当下热门」横向封面书架（`sip.kv` 缓存 3 分钟）以及带封面缩略图的分类入口。
+- **三种视图自由切换**：默认采用「封面墙（书架模式）」，可一键切换为「封面卡片（左封右文）」或「紧凑列表」，并在插件设置中自定义默认视图。
+- **封面认证代理兼容**：所有列表、搜索与总览响应均携带 `defaultHeaders`（含 HTTP Basic 认证头），由 Sip 宿主安全代理并剥离敏感头，确保开启 `ZLIB_OPDS_PASSWORD` 时封面也能正常加载。
+- **完整 HTML/XML 实体解码**：正确解码 `&#34;`、`&#x27;`、`&nbsp;`、`&mdash;` 等实体，避免标题与简介出现原始转义字符。
+- **筛选、排序与语言偏好**：支持按语言与格式快速筛选，按「默认 / 最新出版 / 评分最高」排序，支持在设置里开启「中文优先 / 英语优先」。
+- **多格式下载与按需详情**：自动解析同一本书的多个 OPDS 下载链接（EPUB / PDF / MOBI / AZW3），在详情面板切换格式；实现 `catalogDetail`（按需补全与无简介提示）与 `catalogAction`（一键「搜同作者」与「刷新缓存」）。
+- **一键「加入书架 / 导入并立即阅读」**：由 Sip 拉取文件并导入本地书架。
 
 ## 前置条件
 
@@ -27,14 +28,14 @@
 
 ## 安装
 
-在 Sip 中安装插件（需要 Sip 桌面端已开启社区插件）：
+在 Sip 中安装插件（需要 Sip 桌面端已开启社区插件，封面墙与 `catalogDetail` / `catalogAction` 需新版 Sip 桌面端）：
 
 ```sh
 # 从本地目录安装
 sip plugin install ./sip-plugin-zlib-opds
 
 # 或直接从 GitHub 上的 manifest 安装（打完 tag 后可用）
-sip plugin install https://raw.githubusercontent.com/zhuoyuan32/sip-plugin-zlib-opds/v1.0.0/manifest.json
+sip plugin install https://raw.githubusercontent.com/zhuoyuan32/sip-plugin-zlib-opds/v1.1.0/manifest.json
 ```
 
 也可以把仓库目录复制到 `~/Library/Application Support/ai.qiaomu.sip/plugins/zlib-opds/` 后在 Sip 插件页启用。
@@ -46,50 +47,42 @@ sip plugin install https://raw.githubusercontent.com/zhuoyuan32/sip-plugin-zlib-
 | `serverUrl` | `http://127.0.0.1:8080` | `zlib opds` 的地址 |
 | `username` | `zlib` | 开启 Basic 认证时的用户名 |
 | `password` | 空 | 服务端 `ZLIB_OPDS_PASSWORD` 的值，按 `secret` 加密保存在本机 |
+| `defaultView` | `bookshelf` | 默认浏览视图：`bookshelf`（封面墙）/ `grid`（封面卡片）/ `list`（紧凑列表） |
+| `preferredLanguage` | `all` | 偏好语言：`all` / `chinese`（中文优先）/ `english`（英语优先） |
+| `showOverviewShelves` | `true` | 总览页是否显示「为你推荐」「当下热门」横向封面书架 |
 
 ## 权限声明
 
 | 权限 | 值 | 原因 |
 | --- | --- | --- |
-| `domains` | `["*"]` | 用户可把 `serverUrl` 指向任意自建/局域网地址，无法预先限定域名 |
+| `domains` | `["*"]` | 用户可把 `serverUrl` 指向任意自建/局域网地址，且封面可能托管在不同 CDN 域名 |
 | `localNetwork` | `true` | 默认连接 `127.0.0.1` / 局域网内的 OPDS 服务 |
 | `fs` | `"none"` | 不读写本地文件 |
 | `secrets` | `["password"]` | OPDS Basic 认证密码 |
 
 ## 服务和 Sip 的兼容说明
 
-- 插件把 OPDS `atom:entry` 的 `summary`（简介）和 `content`（格式/大小/年份等元数据行）分开使用；Sip 的目录详情面板只渲染 `summary/description`，元数据行放在副标题与 `meta` 字段。
+- 插件把 OPDS `atom:entry` 的 `summary`（简介）和 `content`（格式/大小/年份/评分等元数据行）分开解析；提取 `rating`（如 `4.8`）、`stats`（如 `2.3 MB`）、`variants`（多格式）和干净的 `meta` 字段。
 - 如果服务端在每条 `entry` 里把 `<dcterms:issued>` 放在 `<updated>` 之前，Sip 内置的「书库搜索」才能拿到正确的出版年份（它按 `issued → updated → published` 顺序取第一个）。
-- **可选的 zlib 服务端增强**：仓库里的 [`server/zlib-opds.patch`](server/zlib-opds.patch) 给 heartleo/zlib 补了三处 OPDS 相关改动——
-  1. feed 的 `entry` 输出 `summary` 简介（去掉 HTML 标签，截断 600 字）；
-  2. 「推荐 / 热门」列表按需并发（8 路）补全单本详情（简介、格式、大小、语言、年份、评分），内存缓存 30 分钟；
-  3. `<dcterms:issued>` 放到 `<updated>` 之前，并把年份拼进 `dcterms:publisher`（如 `上海文化出版社 · 2021`），让 Sip 的「书库搜索」能显示年份；
-  4. 插件端会把 `publisher` 里的年份还原出来，另起一栏「年份」显示，不会重复。
-
-  在 zlib 源码目录执行：
-
-  ```sh
-  git apply /path/to/server/zlib-opds.patch
-  go build -o ~/.local/bin/zlib ./cmd/zlib
-  ```
-
-  不打这个补丁也能用，只是推荐/热门没有简介、Sip「书库搜索」看不到年份。
+- **可选的 zlib 服务端增强**：仓库里的 [`server/zlib-opds.patch`](server/zlib-opds.patch) 给 heartleo/zlib 补了 OPDS 相关增强（简介、`recommended`/`popular` 并发补全、年份字段顺序）。不打补丁也能正常使用封面书架与筛选排序，未带简介的条目在右侧详情面板会温和提示。
 
 ## 开发与校验
 
 ```sh
 sip plugin validate ./sip-plugin-zlib-opds
 sip plugin test ./sip-plugin-zlib-opds --action testConnection --config '{"serverUrl":"http://127.0.0.1:8080","username":"zlib"}'
-sip plugin test ./sip-plugin-zlib-opds --action catalogList --config '{"serverUrl":"http://127.0.0.1:8080","username":"zlib"}' --input '{"path":"/popular"}'
+sip plugin test ./sip-plugin-zlib-opds --action catalogList --config '{"serverUrl":"http://127.0.0.1:8080","username":"zlib"}' --input '{"path":"/"}'
+sip plugin test ./sip-plugin-zlib-opds --action catalogList --config '{"serverUrl":"http://127.0.0.1:8080","username":"zlib"}' --input '{"path":"/recommended"}'
 sip plugin test ./sip-plugin-zlib-opds --action catalogSearch --config '{"serverUrl":"http://127.0.0.1:8080","username":"zlib"}' --input '{"query":"dune"}'
-sip plugin pack ./sip-plugin-zlib-opds --repo zhuoyuan32/sip-plugin-zlib-opds --tag v1.0.0
+sip plugin test ./sip-plugin-zlib-opds --action catalogDetail --config '{"serverUrl":"http://127.0.0.1:8080","username":"zlib"}' --input '{"id":"http://127.0.0.1:8080/dl/1.epub","item":{"id":"http://127.0.0.1:8080/dl/1.epub","name":"Dune"}}'
+sip plugin test ./sip-plugin-zlib-opds --action catalogAction --config '{"serverUrl":"http://127.0.0.1:8080","username":"zlib"}' --input '{"actionId":"clear-cache"}'
+sip plugin pack ./sip-plugin-zlib-opds --repo zhuoyuan32/sip-plugin-zlib-opds --tag v1.1.0
 ```
 
-## 已知限制
+## 说明
 
-- Sip 的**卡片视图**模板本身不渲染封面（列表视图和右侧详情面板正常显示）；插件已经在每个条目上提供 `coverUrl`。
-- Sip 的目录插件协议没有「单项点击」回调，所以简介采用「进列表时服务端按需补全」的方式。
-- 下载会消耗 Z-Library 账号的每日下载额度（`zlib profile` 可查看）。
+- 新版 Sip 桌面端已支持卡片视图、封面墙（书架）视图、横向精选书架、`catalogDetail` 按需详情以及 `catalogAction` 自定义操作按钮。
+- 下载会消耗 Z-Library 账号的每日下载额度（`zlib profile` 可查看），总览页顶部已加入温和提示。
 
 ## 免责声明
 

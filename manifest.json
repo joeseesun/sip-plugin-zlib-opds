@@ -4,9 +4,9 @@
   "id": "zlib-opds",
   "name": "Z-Library OPDS",
   "icon": "sip:library",
-  "tagline": "把自建的 zlib OPDS 目录接入 Sip：浏览推荐/热门/收藏、搜索并直接下载图书。",
-  "description": "连接由 heartleo/zlib 提供的 OPDS 1.2 目录服务（zlib opds），在 Sip 书库工作台里浏览推荐、热门、收藏和下载历史，支持关键词搜索、翻页与一键下载导入书架。下载会消耗该 Z-Library 账号的每日额度。",
-  "version": "1.0.0",
+  "tagline": "把自建的 zlib OPDS 目录接入 Sip：封面书架浏览、筛选排序、搜索并一键导入阅读。",
+  "description": "连接由 heartleo/zlib 提供的 OPDS 1.2 目录服务（zlib opds），在 Sip 书库工作台里以封面书架、卡片或列表浏览推荐、热门、收藏和下载历史，支持关键词搜索、语言/格式筛选、多格式下载、按需详情与搜同作者。下载会消耗该 Z-Library 账号的每日额度。",
+  "version": "1.1.0",
   "author": "zhuoyuan32",
   "license": "MIT",
   "homepage": "https://github.com/zhuoyuan32/sip-plugin-zlib-opds",
@@ -17,6 +17,15 @@
   "capabilities": ["catalog"],
   "mobileCompatible": true,
   "tags": ["zlib", "z-library", "opds", "books", "ebooks"],
+  "catalog": {
+    "defaultLayout": "bookshelf",
+    "coverAspect": "book",
+    "coverFit": "cover",
+    "cardStyle": "side-cover",
+    "searchPlaceholder": "搜索书名、作者、ISBN 或关键词…",
+    "primaryActionLabel": "加入书架",
+    "showUnimportedFilter": true
+  },
   "permissions": {
     "domains": ["*"],
     "localNetwork": true,
@@ -48,6 +57,37 @@
       "description": "服务端 ZLIB_OPDS_PASSWORD 的值；仅监听本机时可留空。",
       "kind": "secret",
       "placeholder": ""
+    },
+    {
+      "key": "defaultView",
+      "label": "默认浏览视图",
+      "description": "选择进入书库列表时的默认排版方式（仍可在页面右上角随时切换）。",
+      "kind": "select",
+      "default": "bookshelf",
+      "options": [
+        { "value": "bookshelf", "label": "封面墙（书店模式）" },
+        { "value": "grid", "label": "封面卡片（左封右文）" },
+        { "value": "list", "label": "紧凑列表" }
+      ]
+    },
+    {
+      "key": "preferredLanguage",
+      "label": "偏好语言",
+      "description": "默认排序时将偏好语言的书籍优先排在前面。",
+      "kind": "select",
+      "default": "all",
+      "options": [
+        { "value": "all", "label": "全部语言" },
+        { "value": "chinese", "label": "中文优先" },
+        { "value": "english", "label": "英语优先" }
+      ]
+    },
+    {
+      "key": "showOverviewShelves",
+      "label": "总览页显示精选书架",
+      "description": "打开总览时展示「为你推荐」与「当下热门」横向封面书架（结果缓存 3 分钟）。",
+      "kind": "boolean",
+      "default": true
     }
   ]
 }
