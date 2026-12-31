@@ -1,0 +1,298 @@
+diff --git a/internal/cli/opds.go b/internal/cli/opds.go
+index d9c8839..81ad9bd 100644
+--- a/internal/cli/opds.go
++++ b/internal/cli/opds.go
+@@ -20,6 +20,7 @@ import (
+ 	"os/signal"
+ 	"strconv"
+ 	"strings"
++	"sync"
+ 	"syscall"
+ 	"time"
+ 
+@@ -176,6 +177,10 @@ type opdsServer struct {
+ 	// configured ones, computed once.
+ 	macKey             []byte
+ 	wantUser, wantPass []byte
++	// enrichCache holds book details fetched for list entries that carry no
++	// description, keyed by the id:hash reference.
++	enrichMu    sync.Mutex
++	enrichCache map[string]opdsEnrichEntry
+ }
+ 
+ func newOPDSHandler(cfg opdsConfig, logger *slog.Logger, transport *zlib.Client) http.Handler {
+@@ -382,13 +387,21 @@ func (s *opdsServer) bookFeed(w http.ResponseWriter, r *http.Request, id, title,
+ 
+ func (s *opdsServer) recommended(w http.ResponseWriter, r *http.Request) {
+ 	s.bookFeed(w, r, "urn:zlib:opds:recommended", "Recommended", "/recommended", func(ctx context.Context, c *zlib.Client) ([]zlib.Book, error) {
+-		return c.RecommendedBooksContext(ctx)
++		books, err := c.RecommendedBooksContext(ctx)
++		if err != nil {
++			return nil, err
++		}
++		return s.enrichBooks(ctx, c, books), nil
+ 	})
+ }
+ 
+ func (s *opdsServer) popular(w http.ResponseWriter, r *http.Request) {
+ 	s.bookFeed(w, r, "urn:zlib:opds:popular", "Most popular", "/popular", func(ctx context.Context, c *zlib.Client) ([]zlib.Book, error) {
+-		return c.MostPopularBooksContext(ctx)
++		books, err := c.MostPopularBooksContext(ctx)
++		if err != nil {
++			return nil, err
++		}
++		return s.enrichBooks(ctx, c, books), nil
+ 	})
+ }
+ 
+diff --git a/internal/cli/opds_enrich.go b/internal/cli/opds_enrich.go
+new file mode 100644
+index 0000000..6273108
+--- /dev/null
++++ b/internal/cli/opds_enrich.go
+@@ -0,0 +1,131 @@
++package cli
++
++import (
++	"context"
++	"strings"
++	"sync"
++	"time"
++
++	zlib "github.com/heartleo/zlib/internal/zlib"
++)
++
++// The recommended and popular feeds only carry id, cover, title and authors.
++// The book detail endpoint fills in description, format, size, language, year
++// and rating, so those feeds are enriched on demand and cached.
++const (
++	opdsEnrichTTL     = 30 * time.Minute
++	opdsEnrichWorkers = 8
++	opdsEnrichTimeout = 6 * time.Second
++)
++
++type opdsEnrichEntry struct {
++	book zlib.Book
++	at   time.Time
++}
++
++// enrichBooks fills missing book fields from the detail endpoint. Failures
++// leave the original entry untouched, so a flaky detail request never breaks
++// the feed.
++func (s *opdsServer) enrichBooks(ctx context.Context, c *zlib.Client, books []zlib.Book) []zlib.Book {
++	out := make([]zlib.Book, len(books))
++	copy(out, books)
++
++	var mu sync.Mutex
++	apply := func(i int, detail zlib.Book) {
++		mu.Lock()
++		out[i] = mergeBookDetail(out[i], detail)
++		mu.Unlock()
++	}
++
++	jobs := make(chan int)
++	var wg sync.WaitGroup
++	workers := opdsEnrichWorkers
++	if workers > len(books) {
++		workers = len(books)
++	}
++	for w := 0; w < workers; w++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for i := range jobs {
++				b := books[i]
++				if strings.TrimSpace(b.Description) != "" {
++					continue
++				}
++				ref := b.ID
++				if b.Hash != "" && !strings.Contains(ref, ":") {
++					ref += ":" + b.Hash
++				}
++				if !strings.Contains(ref, ":") {
++					continue
++				}
++				s.enrichMu.Lock()
++				ent, ok := s.enrichCache[ref]
++				s.enrichMu.Unlock()
++				if ok && time.Since(ent.at) < opdsEnrichTTL {
++					apply(i, ent.book)
++					continue
++				}
++				reqCtx, cancel := context.WithTimeout(ctx, opdsEnrichTimeout)
++				detail, err := c.FetchBookContext(reqCtx, ref)
++				cancel()
++				if err != nil {
++					continue
++				}
++				s.enrichMu.Lock()
++				if s.enrichCache == nil {
++					s.enrichCache = make(map[string]opdsEnrichEntry)
++				}
++				s.enrichCache[ref] = opdsEnrichEntry{book: detail, at: time.Now()}
++				s.enrichMu.Unlock()
++				apply(i, detail)
++			}
++		}()
++	}
++	for i := range books {
++		jobs <- i
++	}
++	close(jobs)
++	wg.Wait()
++	return out
++}
++
++// mergeBookDetail keeps every field the list already had and fills the blanks
++// from the detail response.
++func mergeBookDetail(list, detail zlib.Book) zlib.Book {
++	b := list
++	if b.Description == "" {
++		b.Description = detail.Description
++	}
++	if b.Extension == "" {
++		b.Extension = detail.Extension
++	}
++	if b.Size == "" {
++		b.Size = detail.Size
++	}
++	if b.Language == "" {
++		b.Language = detail.Language
++	}
++	if b.Year == "" {
++		b.Year = detail.Year
++	}
++	if b.Rating == "" {
++		b.Rating = detail.Rating
++	}
++	if b.Publisher == "" {
++		b.Publisher = detail.Publisher
++	}
++	if b.ISBN == "" {
++		b.ISBN = detail.ISBN
++	}
++	if b.ISBN10 == "" {
++		b.ISBN10 = detail.ISBN10
++	}
++	if b.ISBN13 == "" {
++		b.ISBN13 = detail.ISBN13
++	}
++	if b.Cover == "" {
++		b.Cover = detail.Cover
++	}
++	return b
++}
+diff --git a/internal/cli/opds_feed.go b/internal/cli/opds_feed.go
+index e4748f0..aceec39 100644
+--- a/internal/cli/opds_feed.go
++++ b/internal/cli/opds_feed.go
+@@ -3,12 +3,15 @@ package cli
+ import (
+ 	"encoding/xml"
+ 	"fmt"
++	"html"
+ 	"maps"
+ 	"net/url"
+ 	"path"
++	"regexp"
+ 	"strconv"
+ 	"strings"
+ 	"time"
++	"unicode/utf8"
+ 
+ 	zlib "github.com/heartleo/zlib/internal/zlib"
+ )
+@@ -45,14 +48,18 @@ type atomFeed struct {
+ var opdsFeedAuthor = []atomAuthor{{Name: "Z-Library"}}
+ 
+ type atomEntry struct {
+-	Title      string       `xml:"title"`
+-	ID         string       `xml:"id"`
++	Title string `xml:"title"`
++	ID    string `xml:"id"`
++	// Issued sits before Updated on purpose: readers that scan entry children
++	// in order for a publication date (Sip matches any of issued/updated/published
++	// and takes the first) then find the book's year, not the feed timestamp.
++	Issued     string       `xml:"dcterms:issued,omitempty"`
+ 	Updated    string       `xml:"updated"`
+ 	Authors    []atomAuthor `xml:"author"`
+ 	Language   string       `xml:"dcterms:language,omitempty"`
+ 	Publisher  string       `xml:"dcterms:publisher,omitempty"`
+-	Issued     string       `xml:"dcterms:issued,omitempty"`
+ 	Identifier string       `xml:"dcterms:identifier,omitempty"`
++	Summary    *atomText    `xml:"summary,omitempty"`
+ 	Content    *atomText    `xml:"content"`
+ 	Links      []atomLink   `xml:"link"`
+ }
+@@ -181,9 +188,12 @@ func (l opdsLinks) acquisitionFeed(id, title, selfPath string, extra url.Values,
+ func (l opdsLinks) bookEntry(ref, title string, authors []string, b opdsBookFields, now time.Time) atomEntry {
+ 	e := atomEntry{
+ 		Title: title, Updated: now.UTC().Format(time.RFC3339),
+-		Language: b.language, Publisher: b.publisher, Issued: b.year,
++		Language: b.language, Publisher: publisherLabel(b.publisher, b.year), Issued: b.year,
+ 		Content: &atomText{Type: "text", Text: b.summary()},
+ 	}
++	if desc := plainDescription(b.description); desc != "" {
++		e.Summary = &atomText{Type: "text", Text: desc}
++	}
+ 	if e.Title == "" {
+ 		e.Title = "Untitled"
+ 	}
+@@ -220,6 +230,7 @@ func (l opdsLinks) bookEntry(ref, title string, authors []string, b opdsBookFiel
+ type opdsBookFields struct {
+ 	language, publisher, year, extension, size, rating, cover string
+ 	isbn, isbn10, isbn13                                      string
++	description                                               string
+ }
+ 
+ func bookFields(b zlib.Book) opdsBookFields {
+@@ -227,7 +238,7 @@ func bookFields(b zlib.Book) opdsBookFields {
+ 	if year == "0" {
+ 		year = ""
+ 	}
+-	return opdsBookFields{b.Language, b.Publisher, year, b.Extension, b.Size, b.Rating, b.Cover, b.ISBN, b.ISBN10, b.ISBN13}
++	return opdsBookFields{b.Language, b.Publisher, year, b.Extension, b.Size, b.Rating, b.Cover, b.ISBN, b.ISBN10, b.ISBN13, b.Description}
+ }
+ 
+ func historyFields(h zlib.DownloadHistoryItem) opdsBookFields {
+@@ -238,6 +249,40 @@ func historyFields(h zlib.DownloadHistoryItem) opdsBookFields {
+ 	return opdsBookFields{year: year, extension: h.Extension, size: h.Size, cover: h.Cover, isbn: h.ISBN, isbn10: h.ISBN10, isbn13: h.ISBN13}
+ }
+ 
++// publisherLabel joins the publisher with the year. Sip's "书库搜索" version
++// rows show only source · language · format · publisher/size and never render
++// the parsed year, so the year rides along in the publisher field to stay
++// visible there; the year is still in dcterms:issued for other readers.
++func publisherLabel(publisher, year string) string {
++	p, y := strings.TrimSpace(publisher), strings.TrimSpace(year)
++	switch {
++	case p == "":
++		return y
++	case y == "":
++		return p
++	default:
++		return p + " · " + y
++	}
++}
++
++var htmlTagRe = regexp.MustCompile(`(?s)<[^>]*>`)
++
++// plainDescription turns the HTML blurb a Z-Library result carries into a
++// single line of plain text for the OPDS atom:summary element.
++func plainDescription(raw string) string {
++	s := html.UnescapeString(raw)
++	s = htmlTagRe.ReplaceAllString(s, " ")
++	s = strings.Join(strings.Fields(s), " ")
++	if s == "" {
++		return ""
++	}
++	const limit = 600
++	if utf8.RuneCountInString(s) > limit {
++		s = strings.TrimSpace(string([]rune(s)[:limit])) + "…"
++	}
++	return s
++}
++
+ func (b opdsBookFields) summary() string {
+ 	var parts []string
+ 	for _, p := range []string{strings.ToUpper(b.extension), b.size, b.language, b.year} {
